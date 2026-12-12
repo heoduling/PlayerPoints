@@ -1,8 +1,5 @@
 package org.black_ixx.playerpoints.manager;
 
-import com.google.common.cache.CacheBuilder;
-import com.google.common.cache.CacheLoader;
-import com.google.common.cache.LoadingCache;
 import com.google.common.collect.Iterables;
 import com.google.common.io.ByteArrayDataOutput;
 import com.google.common.io.ByteStreams;
@@ -13,6 +10,7 @@ import dev.rosewood.rosegarden.manager.AbstractDataManager;
 import dev.rosewood.rosegarden.scheduler.task.ScheduledTask;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -21,7 +19,6 @@ import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -29,13 +26,13 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedDeque;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
+import java.util.logging.Level;
 import java.util.stream.Collectors;
 import org.black_ixx.playerpoints.config.SettingKey;
 import org.black_ixx.playerpoints.database.migrations._1_Create_Tables;
@@ -58,8 +55,15 @@ public class DataManager extends AbstractDataManager implements Listener {
 
     private ScheduledTask updateTask;
     private ScheduledTask accountUpdateTask;
-    private LoadingCache<UUID, Integer> pointsCache;
-    private final Map<UUID, Deque<PendingTransaction>> pendingTransactions;
+    private final WalletLedger wallets = new WalletLedger();
+    // Only database writers use this lock. Neither a purchase nor a balance read waits on it.
+    private final ReentrantLock writer = new ReentrantLock();
+    private Map<UUID, List<WalletLedger.Change>> batch;
+    private boolean commitUnknown;
+    private int failures;
+    private volatile boolean running;
+    private long cacheNanos;
+    private String sqliteUrl;
     private final Map<UUID, String> pendingUsernameUpdates;
     private final Set<String> allAccountNames;
     private boolean isModernSqlite;
@@ -68,7 +72,6 @@ public class DataManager extends AbstractDataManager implements Listener {
     public DataManager(RosePlugin rosePlugin) {
         super(rosePlugin);
 
-        this.pendingTransactions = new ConcurrentHashMap<>();
         this.pendingUsernameUpdates = new ConcurrentHashMap<>();
         this.allAccountNames = Collections.newSetFromMap(new ConcurrentHashMap<>());
 
@@ -79,23 +82,11 @@ public class DataManager extends AbstractDataManager implements Listener {
     public void reload() {
         super.reload();
 
-        this.pointsCache = CacheBuilder.newBuilder()
-                .concurrencyLevel(2)
-                .expireAfterAccess(5, TimeUnit.MINUTES)
-                .refreshAfterWrite(org.black_ixx.playerpoints.config.SettingKey.CACHE_DURATION.get(), TimeUnit.SECONDS)
-                .build(new CacheLoader<UUID, Integer>() {
-                    @Override
-                    public Integer load(UUID uuid) {
-                        return DataManager.this.getPoints(uuid);
-                    }
-                });
-
-        this.updateTask = this.rosePlugin.getScheduler().runTaskTimerAsync(this::update, 10L, 10L);
-        if (SettingKey.TAB_COMPLETE_SHOW_ALL_PLAYERS.get())
-            this.accountUpdateTask = this.rosePlugin.getScheduler().runTaskTimerAsync(this::updateAccountUUIDMaps, 10L, org.black_ixx.playerpoints.config.SettingKey.CACHED_ACCOUNT_LIST_REFRESH_INTERVAL.get() * 20);
-
+        this.cacheNanos = TimeUnit.SECONDS.toNanos(SettingKey.CACHE_DURATION.get());
+        this.sqliteUrl = null;
         if (this.databaseConnector instanceof SQLiteConnector) {
             this.databaseConnector.connect(connection -> {
+                this.sqliteUrl = connection.getMetaData().getURL();
                 // Get SQLite version
                 try (Statement stmt = connection.createStatement();
                      ResultSet rs = stmt.executeQuery("SELECT sqlite_version()")) {
@@ -114,10 +105,17 @@ public class DataManager extends AbstractDataManager implements Listener {
         }
 
         this.logTransactions = SettingKey.LOG_TRANSACTIONS.get();
+        this.running = true;
+        this.wallets.resume();
+        this.updateTask = this.rosePlugin.getScheduler().runTaskTimerAsync(this::update, 10L, 10L);
+        if (SettingKey.TAB_COMPLETE_SHOW_ALL_PLAYERS.get())
+            this.accountUpdateTask = this.rosePlugin.getScheduler().runTaskTimerAsync(this::updateAccountUUIDMaps, 10L, org.black_ixx.playerpoints.config.SettingKey.CACHED_ACCOUNT_LIST_REFRESH_INTERVAL.get() * 20);
     }
 
     @Override
     public void disable() {
+        this.running = false;
+        this.wallets.pause();
         if (this.updateTask != null) {
             this.updateTask.cancel();
             this.updateTask = null;
@@ -128,35 +126,132 @@ public class DataManager extends AbstractDataManager implements Listener {
             this.accountUpdateTask = null;
         }
 
-        this.update();
-
-        this.pointsCache.invalidateAll();
-        this.pendingTransactions.clear();
-        this.pendingUsernameUpdates.clear();
-        this.allAccountNames.clear();
-
-        super.disable();
+        try {
+            if (this.writer.tryLock(10, TimeUnit.SECONDS)) {
+                try {
+                    this.flush();
+                    this.flushNames();
+                } finally {
+                    this.writer.unlock();
+                }
+            }
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        } finally {
+            int count = this.wallets.unsaved();
+            if (count != 0)
+                this.rosePlugin.getLogger().severe("Shutdown with " + count + " wallets still unconfirmed!");
+            this.pendingUsernameUpdates.clear();
+            this.allAccountNames.clear();
+            super.disable();
+        }
     }
 
-    /**
-     * Pushes any pending points changes to the database
-     */
     private void update() {
-        // Push any points changes to the database
-        Map<UUID, Deque<PendingTransaction>> processingPendingTransactions;
-        synchronized (this.pendingTransactions) {
-            if (this.pendingTransactions.isEmpty())
-                return;
-
-            processingPendingTransactions = new HashMap<>(this.pendingTransactions);
-            this.pendingTransactions.clear();
+        if (!this.writer.tryLock())
+            return;
+        try {
+            if (this.running) {
+                this.flush();
+                this.flushNames();
+            }
+        } finally {
+            this.writer.unlock();
         }
+    }
 
-        this.updatePoints(processingPendingTransactions);
-
+    private void flushNames() {
         if (!this.pendingUsernameUpdates.isEmpty()) {
-            this.updateCachedUsernames(this.pendingUsernameUpdates);
-            this.pendingUsernameUpdates.clear();
+            Map<UUID, String> names = new HashMap<>(this.pendingUsernameUpdates);
+            this.updateCachedUsernames(names);
+            names.forEach(this.pendingUsernameUpdates::remove);
+        }
+    }
+
+    // The caller holds writer, never the wallet monitor. A failed batch stays ahead of newer changes.
+    private boolean flush() {
+        if (this.commitUnknown)
+            return false;
+        while (true) {
+            if (this.batch == null)
+                this.batch = this.wallets.detach();
+            if (this.batch.isEmpty()) {
+                this.batch = null;
+                return true;
+            }
+
+            Map<UUID, Integer> balances = new HashMap<>();
+            boolean committing = false;
+            boolean committed = false;
+            try (Connection connection = this.openWriter()) {
+                connection.setAutoCommit(false);
+                try {
+                    this.writeBatch(connection, balances);
+                    committing = true;
+                    connection.commit();
+                    committed = true;
+                } catch (SQLException | RuntimeException ex) {
+                    try {
+                        connection.rollback();
+                    } catch (SQLException rollbackError) {
+                        ex.addSuppressed(rollbackError);
+                    }
+                    throw ex;
+                }
+            } catch (SQLException | RuntimeException ex) {
+                if (!committed) {
+                    this.commitUnknown = committing;
+                    this.wallets.failed(true);
+                    if (committing || this.failures++ % 60 == 0 || !this.running)
+                        this.rosePlugin.getLogger().log(Level.SEVERE, committing
+                                ? "Commit outcome unknown. Wallet changes paused. Reconcile before restart: " + this.batch.keySet()
+                                : "Batch not committed. Wallet changes paused until retry.", ex);
+                    return false;
+                }
+                this.rosePlugin.getLogger().log(Level.WARNING, "Connection close failed after commit", ex);
+            }
+
+            Map<UUID, List<WalletLedger.Change>> saved = this.batch;
+            this.batch = null;
+            saved.forEach((id, changes) ->
+                    this.wallets.committed(id, balances.get(id), changes.get(changes.size() - 1).expected));
+            if (this.failures != 0) {
+                this.failures = 0;
+                this.rosePlugin.getLogger().info("Retried wallet batch committed. Wallet changes resumed.");
+            }
+            this.wallets.failed(false);
+            if (this.running && SettingKey.BUNGEECORD_SEND_UPDATES.get() && this.rosePlugin.isEnabled()) {
+                try {
+                    for (UUID id : saved.keySet())
+                        this.notifyProxy(id);
+                } catch (RuntimeException ex) {
+                    this.rosePlugin.getLogger().log(Level.WARNING, "Proxy refresh failed after wallet commit", ex);
+                }
+            }
+            if (this.wallets.available())
+                return true;
+            // Maintenance and shutdown have closed admission. Drain any remaining tail.
+        }
+    }
+
+    private Connection openWriter() throws SQLException {
+        // RoseGarden shares its SQLite connection and commits after every callback.
+        // A private connection prevents unrelated reads from committing half a payment.
+        return this.databaseConnector instanceof SQLiteConnector
+                ? DriverManager.getConnection(this.sqliteUrl) : this.databaseConnector.connect();
+    }
+
+    private <T> T maintenance(Supplier<T> operation) {
+        this.writer.lock();
+        try {
+            this.wallets.pause();
+            if (!this.flush())
+                throw new IllegalStateException("Cannot edit accounts while wallet changes are unconfirmed");
+            return operation.get();
+        } finally {
+            if (this.running)
+                this.wallets.resume();
+            this.writer.unlock();
         }
     }
 
@@ -185,7 +280,7 @@ public class DataManager extends AbstractDataManager implements Listener {
     @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerPreLogin(AsyncPlayerPreLoginEvent event) {
         if (event.getLoginResult() == AsyncPlayerPreLoginEvent.Result.ALLOWED)
-            this.pointsCache.put(event.getUniqueId(), this.getPoints(event.getUniqueId()));
+            this.loadBalance(event.getUniqueId(), true);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -202,87 +297,48 @@ public class DataManager extends AbstractDataManager implements Listener {
      * @return the effective points value
      */
     public int getEffectivePoints(UUID playerId) {
-        return this.getEffectivePoints(playerId, this.pendingTransactions.get(playerId), null);
+        this.loadBalance(playerId, false);
+        Integer balance = this.wallets.balance(playerId);
+        return balance == null ? 0 : balance;
     }
 
     public int getEffectivePoints(UUID playerId, int points) {
-        return this.getEffectivePoints(playerId, this.pendingTransactions.get(playerId), points);
+        return this.wallets.leaderboard(playerId, points);
     }
 
-    private int getEffectivePoints(UUID playerId, Deque<PendingTransaction> transactions, Integer points) {
-        // Get the cached amount or fetch it fresh from the database
-        if (points == null) {
-            try {
-                points = this.pointsCache.get(playerId);
-            } catch (ExecutionException e) {
-                e.printStackTrace();
-                points = 0;
-            }
-        }
-
-        // Apply any pending transactions
-        if (transactions != null) {
-            for (PendingTransaction transaction : transactions) {
-                switch (transaction.getUpdateType()) {
-                    case SET:
-                        points = transaction.getAmount();
-                        break;
-
-                    case OFFSET:
-                        points += transaction.getAmount();
-                        break;
-
-                    default:
-                        throw new IllegalStateException("Invalid transaction type");
-                }
-            }
-        }
-
-        return points;
-    }
-
-    /**
-     * Refreshes a player's points to the value in the database if they are online
-     *
-     * @param uuid The player's UUID
-     */
     public void refreshPoints(UUID uuid) {
-        this.rosePlugin.getScheduler().runTaskAsync(() -> this.pointsCache.put(uuid, this.getPoints(uuid)));
+        if (this.running)
+            this.rosePlugin.getScheduler().runTaskAsync(() -> this.loadBalance(uuid, true));
     }
 
-    /**
-     * Performs a database query and hangs the current thread, also caches the points entry
-     *
-     * @param playerId The UUID of the Player
-     * @return the amount of points the Player has
-     */
-    private int getPoints(UUID playerId) {
-        AtomicInteger value = new AtomicInteger();
-        AtomicBoolean generate = new AtomicBoolean(false);
-        this.databaseConnector.connect(connection -> {
-            String query = "SELECT points FROM " + this.getPointsTableName() + " WHERE " + this.getUuidColumnName() + " = ?";
-            try (PreparedStatement statement = connection.prepareStatement(query)) {
-                statement.setString(1, playerId.toString());
-                ResultSet result = statement.executeQuery();
-                if (result.next()) {
-                    value.set(result.getInt(1));
-                } else {
-                    generate.set(true);
-                }
-            }
-        });
-
-        if (generate.get()) {
-            int startingBalance = org.black_ixx.playerpoints.config.SettingKey.STARTING_BALANCE.get();
-            this.setPoints(TransactionType.SET, playerId, "Starting balance", null, startingBalance);
-            value.set(startingBalance);
+    private void loadBalance(UUID id, boolean force) {
+        WalletLedger.Snapshot ticket = this.wallets.beginRead(id, force ? 0 : this.cacheNanos);
+        if (ticket == null)
+            return;
+        if (!force && ticket.value != null && Bukkit.isPrimaryThread()) {
+            this.rosePlugin.getScheduler().runTaskAsync(() -> this.readBalance(id, ticket));
+        } else {
+            this.readBalance(id, ticket);
         }
-
-        return value.get();
     }
 
-    private Deque<PendingTransaction> getPendingTransactions(UUID playerId) {
-        return this.pendingTransactions.computeIfAbsent(playerId, x -> new ConcurrentLinkedDeque<>());
+    private void readBalance(UUID id, WalletLedger.Snapshot ticket) {
+        AtomicReference<Integer> stored = new AtomicReference<>();
+        try {
+            if (!this.running)
+                return;
+            this.databaseConnector.connect(connection -> {
+                String query = "SELECT points FROM " + this.getPointsTableName() + " WHERE " + this.getUuidColumnName() + " = ?";
+                try (PreparedStatement statement = connection.prepareStatement(query)) {
+                    statement.setString(1, id.toString());
+                    try (ResultSet result = statement.executeQuery()) {
+                        stored.set(result.next() ? Math.max(0, result.getInt(1)) : -1);
+                    }
+                }
+            });
+        } finally {
+            this.wallets.finishRead(id, ticket, stored.get(), Math.max(0, SettingKey.STARTING_BALANCE.get()));
+        }
     }
 
     /**
@@ -296,11 +352,7 @@ public class DataManager extends AbstractDataManager implements Listener {
      * @return true if the transaction was successful, false otherwise
      */
     public boolean setPoints(TransactionType transactionType, UUID playerId, String sourceDescription, UUID source, int amount) {
-        if (amount < 0)
-            return false;
-
-        this.getPendingTransactions(playerId).add(new PendingTransaction(UpdateType.SET, transactionType, sourceDescription, source, amount));
-        return true;
+        return this.wallets.set(playerId, new PendingTransaction(UpdateType.SET, transactionType, sourceDescription, source, amount));
     }
 
     /**
@@ -312,101 +364,85 @@ public class DataManager extends AbstractDataManager implements Listener {
      * @return true if the transaction was successful, false otherwise
      */
     public boolean offsetPoints(TransactionType transactionType, UUID playerId, String sourceDescription, UUID source, int amount) {
-        int points = this.getEffectivePoints(playerId);
-        if (points + amount < 0)
-            return false;
-
-        this.getPendingTransactions(playerId).add(new PendingTransaction(UpdateType.OFFSET, transactionType, sourceDescription, source, amount));
-        return true;
+        this.loadBalance(playerId, false);
+        return this.wallets.offset(playerId, new PendingTransaction(UpdateType.OFFSET, transactionType, sourceDescription, source, amount));
     }
 
-    private void updatePoints(Map<UUID, Deque<PendingTransaction>> transactionsMap) {
-        this.databaseConnector.connect(connection -> {
-            String offsetQuery = "INSERT INTO " + this.getPointsTableName() + " (" + this.getUuidColumnName() + ", points) VALUES (?, ?) ";
-            String setQuery = offsetQuery;
-            String getQuery = "SELECT points FROM " + this.getPointsTableName() + " WHERE " + this.getUuidColumnName() + " = ?";
-            boolean mysql = false;
-            if (this.databaseConnector instanceof SQLiteConnector) {
-                if (this.isModernSqlite) {
-                    offsetQuery += "ON CONFLICT(" + this.getUuidColumnName() + ") DO UPDATE SET points = MAX(0, points + ?)";
-                    setQuery += "ON CONFLICT(" + this.getUuidColumnName() + ") DO UPDATE SET points = ?";
-                } else {
-                    offsetQuery = "INSERT OR REPLACE INTO " + this.getPointsTableName() + " (" + this.getUuidColumnName() + ", points) " +
-                            "VALUES (?, COALESCE((SELECT MAX(0, points + ?) FROM " + this.getPointsTableName() + " WHERE " + this.getUuidColumnName() + " = ?), ?))";
-                    setQuery = "INSERT OR REPLACE INTO " + this.getPointsTableName() + " (" + this.getUuidColumnName() + ", points) VALUES (?, ?)";
-                }
-            } else {
-                offsetQuery += "ON DUPLICATE KEY UPDATE points = GREATEST(0, points + ?)";
-                setQuery += "ON DUPLICATE KEY UPDATE points = ?";
-                mysql = true;
-            }
+    public boolean payPoints(UUID sender, UUID receiver, int debit, int credit) {
+        this.loadBalance(sender, false);
+        this.loadBalance(receiver, false);
+        return this.wallets.pay(sender, receiver, debit, credit);
+    }
 
-            for (Map.Entry<UUID, Deque<PendingTransaction>> entry : transactionsMap.entrySet()) {
-                UUID uuid = entry.getKey();
-                for (PendingTransaction transaction : entry.getValue()) {
-                    switch (transaction.getUpdateType()) {
-                        case OFFSET:
-                            try (PreparedStatement statement = connection.prepareStatement(offsetQuery)) {
-                                statement.setString(1, uuid.toString());
-                                statement.setInt(2, transaction.getAmount());
-                                if (mysql || this.isModernSqlite) {
-                                    statement.setInt(3, transaction.getAmount());
-                                } else {
-                                    statement.setString(3, uuid.toString());
-                                    statement.setInt(4, transaction.getAmount());
-                                }
-                                statement.executeUpdate();
-                            }
-                            break;
-
-                        case SET:
-                            try (PreparedStatement statement = connection.prepareStatement(setQuery)) {
-                                statement.setString(1, uuid.toString());
-                                statement.setInt(2, transaction.getAmount());
-                                if (mysql || this.isModernSqlite) {
-                                    statement.setInt(3, transaction.getAmount());
-                                }
-                                statement.executeUpdate();
-                            }
-                            break;
-
-                        default:
-                            throw new IllegalStateException("Invalid transaction type");
+    private void writeBatch(Connection connection, Map<UUID, Integer> balances) throws SQLException {
+        String table = this.getPointsTableName();
+        String key = this.getUuidColumnName();
+        String insert = "INSERT INTO " + table + " (" + key + ", points) VALUES (?, ?)";
+        String set = this.sqliteUrl == null ? insert + " ON DUPLICATE KEY UPDATE points = ?"
+                : this.isModernSqlite ? insert + " ON CONFLICT(" + key + ") DO UPDATE SET points = ?"
+                : "INSERT OR REPLACE INTO " + table + " (" + key + ", points) VALUES (?, ?)";
+        String offset = "UPDATE " + table + " SET points = points + ? WHERE " + key + " = ? AND points BETWEEN ? AND ?";
+        String read = "SELECT points FROM " + table + " WHERE " + key + " = ?";
+        try (PreparedStatement createRow = connection.prepareStatement(insert);
+             PreparedStatement setRow = connection.prepareStatement(set);
+             PreparedStatement changeRow = connection.prepareStatement(offset);
+             PreparedStatement readRow = connection.prepareStatement(read)) {
+            for (Map.Entry<UUID, List<WalletLedger.Change>> entry : this.batch.entrySet()) {
+                String uuid = entry.getKey().toString();
+                for (WalletLedger.Change change : entry.getValue()) {
+                    PendingTransaction tx = change.transaction;
+                    int amount = tx.getAmount();
+                    if (tx.getUpdateType() == UpdateType.SET) {
+                        PreparedStatement statement = change.create ? createRow : setRow;
+                        statement.setString(1, uuid);
+                        statement.setInt(2, amount);
+                        if (!change.create && (this.sqliteUrl == null || this.isModernSqlite))
+                            statement.setInt(3, amount);
+                        statement.executeUpdate();
+                    } else if (amount != 0) {
+                        // Never turn a partial deduction into a full debit in the transaction log.
+                        changeRow.setInt(1, amount);
+                        changeRow.setString(2, uuid);
+                        changeRow.setLong(3, Math.max(0L, -(long) amount));
+                        changeRow.setInt(4, Integer.MAX_VALUE - Math.max(0, amount));
+                        if (changeRow.executeUpdate() != 1)
+                            throw new SQLException("Wallet changed outside this writer: " + uuid);
                     }
-
-                    this.logTransaction(connection, uuid, transaction);
+                    this.logTransaction(connection, entry.getKey(), tx);
                 }
 
-                try (PreparedStatement statement = connection.prepareStatement(getQuery)) {
-                    statement.setString(1, uuid.toString());
-                    ResultSet result = statement.executeQuery();
-                    if (result.next()) {
-                        this.pointsCache.put(uuid, result.getInt(1));
-                    } else {
-                        this.pointsCache.invalidate(uuid);
-                    }
-                }
-
-                // Send update to BungeeCord if enabled
-                if (org.black_ixx.playerpoints.config.SettingKey.BUNGEECORD_SEND_UPDATES.get() && this.rosePlugin.isEnabled()) {
-                    ByteArrayDataOutput output = ByteStreams.newDataOutput();
-                    output.writeUTF("Forward");
-                    output.writeUTF("ONLINE");
-                    output.writeUTF(PointsMessageListener.REFRESH_SUBCHANNEL);
-
-                    byte[] bytes = entry.getKey().toString().getBytes(StandardCharsets.UTF_8);
-                    output.writeShort(bytes.length);
-                    output.write(bytes);
-
-                    Player attachedPlayer = Iterables.getFirst(Bukkit.getOnlinePlayers(), null);
-                    if (attachedPlayer != null)
-                        attachedPlayer.sendPluginMessage(this.rosePlugin, PointsMessageListener.CHANNEL, output.toByteArray());
+                readRow.setString(1, uuid);
+                try (ResultSet rows = readRow.executeQuery()) {
+                    if (!rows.next())
+                        throw new SQLException("Missing wallet: " + uuid);
+                    balances.put(entry.getKey(), rows.getInt(1));
                 }
             }
-        });
+        }
+    }
+
+    private void notifyProxy(UUID id) {
+        Player attachedPlayer = Iterables.getFirst(Bukkit.getOnlinePlayers(), null);
+        if (attachedPlayer == null)
+            return;
+        ByteArrayDataOutput output = ByteStreams.newDataOutput();
+        output.writeUTF("Forward");
+        output.writeUTF("ONLINE");
+        output.writeUTF(PointsMessageListener.REFRESH_SUBCHANNEL);
+        byte[] bytes = id.toString().getBytes(StandardCharsets.UTF_8);
+        output.writeShort(bytes.length);
+        output.write(bytes);
+        attachedPlayer.sendPluginMessage(this.rosePlugin, PointsMessageListener.CHANNEL, output.toByteArray());
     }
 
     public void offsetAllPoints(int amount) {
+        this.maintenance(() -> {
+            this.offsetAllPointsNow(amount);
+            return null;
+        });
+    }
+
+    private void offsetAllPointsNow(int amount) {
         if (amount == 0)
             return;
 
@@ -418,9 +454,6 @@ public class DataManager extends AbstractDataManager implements Listener {
                 statement.executeUpdate();
             }
         });
-
-        for (Player player : Bukkit.getOnlinePlayers())
-            this.pointsCache.put(player.getUniqueId(), this.getPoints(player.getUniqueId()));
     }
 
     public boolean doesDataExist() {
@@ -523,9 +556,14 @@ public class DataManager extends AbstractDataManager implements Listener {
     }
 
     public void deleteAccount(UUID accountID) {
-        this.pointsCache.invalidate(accountID);
-        this.pendingTransactions.remove(accountID);
+        this.maintenance(() -> {
+            this.deleteAccountNow(accountID);
+            return null;
+        });
+    }
 
+    private void deleteAccountNow(UUID accountID) {
+        this.pendingUsernameUpdates.remove(accountID);
         String username = this.lookupCachedUsername(accountID);
 
         this.databaseConnector.connect(connection -> {
@@ -545,9 +583,13 @@ public class DataManager extends AbstractDataManager implements Listener {
     }
 
     public void importData(Map<UUID, Integer> data, Map<UUID, String> cachedUsernames) {
-        this.pointsCache.invalidateAll();
-        this.pendingTransactions.clear();
+        this.maintenance(() -> {
+            this.importDataNow(data, cachedUsernames);
+            return null;
+        });
+    }
 
+    private void importDataNow(Map<UUID, Integer> data, Map<UUID, String> cachedUsernames) {
         this.databaseConnector.connect(connection -> {
             String purgeQuery = "DELETE FROM " + this.getPointsTableName();
             try (Statement statement = connection.createStatement()) {
@@ -570,9 +612,10 @@ public class DataManager extends AbstractDataManager implements Listener {
     }
 
     public boolean importLegacyTable(String tableName) {
-        this.pointsCache.invalidateAll();
-        this.pendingTransactions.clear();
+        return this.maintenance(() -> this.importLegacyTableNow(tableName));
+    }
 
+    private boolean importLegacyTableNow(String tableName) {
         AtomicBoolean value = new AtomicBoolean();
         this.databaseConnector.connect(connection -> {
             try {

@@ -196,18 +196,16 @@ public class PlayerPointsAPI {
             return false;
 
         DataManager dataManager = this.plugin.getManager(DataManager.class);
-        if (!dataManager.offsetPoints(TransactionType.PAY_SENDER, sourceId, "Pay", targetId, takeEvent.getChange())) // Sender balance is not enough, cancel the payment
+        if (dataManager.getEffectivePoints(sourceId) < -takeEvent.getChange())
             return false;
 
         PlayerPointsChangeEvent giveEvent = new PlayerPointsChangeEvent(targetId, amount, TransactionType.PAY_RECEIVER);
         Bukkit.getPluginManager().callEvent(giveEvent);
-        // If the receiving amount is now 0 or negative, or the amount could not be given, cancel the payment and refund the sender
-        if (giveEvent.isCancelled() || giveEvent.getChange() <= 0 || !dataManager.offsetPoints(TransactionType.PAY_RECEIVER, targetId, "Pay", sourceId, giveEvent.getChange())) {
-            dataManager.offsetPoints(TransactionType.OFFSET, sourceId, "Refunded Pay", targetId, -takeEvent.getChange());
+        if (giveEvent.isCancelled() || giveEvent.getChange() <= 0)
             return false;
-        }
 
-        return true;
+        // Callbacks may re-enter the API. Recheck both accounts and enqueue both sides together.
+        return dataManager.payPoints(sourceId, targetId, takeEvent.getChange(), giveEvent.getChange());
     }
 
     /**

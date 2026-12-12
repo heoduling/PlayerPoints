@@ -74,7 +74,7 @@ public class _1_Create_Tables extends DataMigration {
         PlayerPoints plugin = PlayerPoints.getInstance();
         DataManager dataManager = plugin.getManager(DataManager.class);
         File file = new File(plugin.getDataFolder(), "storage.yml");
-        if (!dataManager.doesDataExist() && file.exists() && connector instanceof SQLiteConnector) {
+        if (connector instanceof SQLiteConnector && file.exists() && !dataManager.doesDataExist()) {
             try {
                 FileConfiguration configuration = YamlConfiguration.loadConfiguration(file);
                 ConfigurationSection section = configuration.getConfigurationSection("Points");
